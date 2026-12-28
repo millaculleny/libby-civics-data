@@ -2071,7 +2071,14 @@ document.addEventListener("keydown", e => {
 /* ---------- cloud account (Supabase): optional, keeps progress across devices ---------- */
 const SB = {"url": "https://mixompfmzbdeeewbohij.supabase.co", "anon": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im1peG9tcGZtemJkZWVld2JvaGlqIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTM3OTI4NzcsImV4cCI6MjEwOTM2ODg3N30.IHfNZ6i__7sZ1K73SwW17_0snKOLjyxCmUDDSenbWcc"};
 const SBK = "libbycivics.session";
-let SESS = null; try { localStorage.removeItem(SBK); } catch(e){}   /* no saved sign-in: the person types login and password every time the app opens */
+function readSess(){
+  try {
+    const session = JSON.parse(localStorage.getItem(SBK));
+    if (session?.user?.id && session.user.email && session.access_token && session.refresh_token && Number.isFinite(session.expires_at)) return session;
+  } catch(e){}
+  return null;
+}
+let SESS = readSess(), refreshTask = null;
 let cloudMsg = "", pushT = null;
 async function sbFetch(path, opts){
   opts = opts || {};
@@ -2081,15 +2088,36 @@ async function sbFetch(path, opts){
 }
 function setSess(j){
   SESS = {access_token: j.access_token, refresh_token: j.refresh_token, expires_at: Date.now() + ((j.expires_in || 3600) * 1000) - 60000, user: {id: j.user.id, email: j.user.email}};
+  try { localStorage.setItem(SBK, JSON.stringify(SESS)); } catch(e){}
 }
 async function ensureSess(){
   if (!SB || !SESS) return false;
   if (Date.now() < SESS.expires_at) return true;
-  try {
-    const r = await sbFetch("/auth/v1/token?grant_type=refresh_token", {method: "POST", headers: {Authorization: "Bearer " + SB.anon}, body: JSON.stringify({refresh_token: SESS.refresh_token})});
-    if (!r.ok) throw new Error("expired");
-    setSess(await r.json()); return true;
-  } catch(e){ return false; }
+  if (refreshTask) return refreshTask;
+  const previous = SESS;
+  const refresh = async () => {
+    if (SESS !== previous) return false;
+    const saved = readSess();
+    if (saved?.user.id === previous.user.id && saved.refresh_token !== previous.refresh_token) {
+      SESS = saved;
+      if (Date.now() < saved.expires_at) return true;
+    }
+    const current = SESS;
+    const r = await sbFetch("/auth/v1/token?grant_type=refresh_token", {method: "POST", headers: {Authorization: "Bearer " + SB.anon}, body: JSON.stringify({refresh_token: current.refresh_token})});
+    if (SESS !== current) return false;
+    if (!r.ok) {
+      const error = await r.json().catch(() => ({}));
+      if (SESS === current && ["refresh_token_not_found", "refresh_token_already_used", "session_not_found", "session_expired"].includes(error.error_code)) signOut();
+      return false;
+    }
+    const renewed = await r.json();
+    if (SESS !== current) return false;
+    setSess(renewed);
+    return true;
+  };
+  refreshTask = (navigator.locks ? navigator.locks.request(SBK, refresh) : refresh())
+    .catch(() => false).finally(() => { refreshTask = null; });
+  return refreshTask;
 }
 async function authDo(kind, email, pw, quiet){
   const path = kind === "up" ? "/auth/v1/signup" : "/auth/v1/token?grant_type=password";
@@ -2103,7 +2131,8 @@ async function authDo(kind, email, pw, quiet){
     if (/invalid login|invalid credentials/i.test(m)) throw new Error("Wrong login or password.");
     throw new Error(m || "Could not sign in.");
   }
-  if (!j.access_token) throw new Error("The account was created but could not sign in. Try Sign in.");
+  if (!j.access_token && kind === "up") return authDo("in", email, pw, quiet);
+  if (!j.access_token) throw new Error("Could not sign in.");
   setSess(j); if (!quiet) await cloudPull();
 }
 /* merge: never lose progress made on either side */
@@ -2141,8 +2170,13 @@ function mergeProgress(row){
 async function cloudPull(){
   if (!(await ensureSess())) return;
   try {
-    const r = await sbFetch("/rest/v1/libby_progress?select=*&user_id=eq." + SESS.user.id);
-    if (r.ok){ const rows = await r.json(); if (rows[0]) mergeProgress(rows[0]); }
+    const userId = SESS?.user.id;
+    if (!userId) return;
+    const r = await sbFetch("/rest/v1/libby_progress?select=*&user_id=eq." + userId);
+    if (!r.ok) throw new Error("Could not retrieve progress");
+    const rows = await r.json();
+    if (SESS?.user.id !== userId) return;
+    if (rows[0]) mergeProgress(rows[0]);
     try { localStorage.setItem(KEY, JSON.stringify(S)); } catch(e){}
     await doPush();
     cloudMsg = "Synced " + new Date().toLocaleTimeString(); topbar(); if (TAB === "me") vMe();
@@ -2150,7 +2184,7 @@ async function cloudPull(){
 }
 function cloudPush(){ if (!SB || !SESS) return; clearTimeout(pushT); pushT = setTimeout(doPush, 2500); }
 async function doPush(){
-  if (!(await ensureSess())) { cloudMsg = "Signed out. Sign in again to keep syncing."; return; }
+  if (!(await ensureSess()) || !SESS) { cloudMsg = "Could not sync. Your progress is safe on this device."; return; }
   const row = {user_id: SESS.user.id, name: S.name || null, state: S.state || null, xp: S.xp, streak: S.days, last_day: S.last || null, played: S.played, passed: S.passed, data: {q: S.q, hist: S.hist, style: S.style, autoRead: S.autoRead, sound: S.sound, mock: S.mock, mockXp: S.mockXp, hatched: S.hatched, coinsEarned: S.coinsEarned, coinsSpent: S.coinsSpent, gemsEarned: S.gemsEarned, gemsSpent: S.gemsSpent, bonusUntil: S.bonusUntil, ach: S.ach, st: S.st, mis: S.mis, shieldBought: S.shieldBought, shieldUsed: S.shieldUsed, hintsBought: S.hintsBought, hintsUsed: S.hintsUsed, own: S.own}};
   try {
     const r = await sbFetch("/rest/v1/libby_progress?on_conflict=user_id", {method: "POST", headers: {Prefer: "resolution=merge-duplicates,return=minimal"}, body: JSON.stringify(row)});
@@ -2184,10 +2218,20 @@ function wireAccount(){
   $("signOut").onclick = () => signOut();
 }
 function signOut(){
+  const session = SESS;
+  try { localStorage.removeItem(SBK); } catch(e){}
+  if (session) sbFetch("/auth/v1/logout?scope=local", {method: "POST", headers: {Authorization: "Bearer " + session.access_token}}).catch(() => {});
+  clearAccount();
+}
+function clearAccount(){
   clearTimeout(pushT);
   SESS = null; cloudMsg = ""; KEY = "libbycivics.v2"; S = freshState();
   loginGate("in");
 }
+window.addEventListener("storage", e => {
+  if (e.key === SBK && !e.newValue && SESS) clearAccount();
+});
+window.addEventListener("online", () => { if (SESS) cloudPull(); });
 /* start working with one account: its own local copy, then merge with the cloud */
 function useAccount(login){
   KEY = "libbycivics.v2.u." + login;
@@ -2196,7 +2240,7 @@ function useAccount(login){
 }
 
 const EYE = {on:'<svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1.5 12S5.5 5 12 5s10.5 7 10.5 7-4 7-10.5 7S1.5 12 1.5 12z"/><circle cx="12" cy="12" r="3.2"/></svg>', off:'<svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.6 5.1A10 10 0 0 1 12 5c6.5 0 10.5 7 10.5 7a17 17 0 0 1-3.2 4M6.4 6.5C3.4 8.4 1.5 12 1.5 12S5.5 19 12 19c1.6 0 3-.4 4.3-1M3 3l18 18"/><path d="M9.9 9.9a3.2 3.2 0 0 0 4.2 4.2"/></svg>'};
-/* ---------- login gate: shown every time the app opens ---------- */
+/* ---------- login gate ---------- */
 function loginGate(mode, msg0){
   const up = mode === "up";
   const opts = ["<option value=''>Select where you live</option>"].concat(Object.keys(CAPITALS).map(n => "<option>" + n + "</option>"), ["<option>" + DC + "</option>"], Object.keys(TERRITORIES).map(n => "<option>" + n + "</option>")).join("");
@@ -2408,7 +2452,18 @@ function checkEvolve(){
   playEvolution(from, si);
 }
 
-$("logoImg").src = IMG.logo; if (SB){ loginGate("in"); } else { nav(); render(); if (!S.onboarded) onboarding(); else { S.hatched = true; intro(); } }
+$("logoImg").src = IMG.logo;
+if (SB && SESS){
+  useAccount(loginOf(SESS.user.email));
+  $("onb").hidden = true;
+  nav(); render();
+  cloudPull().then(() => { if (SESS && TAB === "home") render(); });
+} else if (SB){
+  loginGate("in");
+} else {
+  nav(); render();
+  if (!S.onboarded) onboarding(); else { S.hatched = true; intro(); }
+}
 refreshOfficials();
 /* preview helper: index.html?evo=1-2 plays the evolution scene for stages 1 to 2 (use evo=1-4 for a multi-stage jump) */
 (() => { const m = /[?&]evo=(\d)-(\d)/.exec(location.search); if (m && +m[2] > +m[1] && +m[2] <= 5) setTimeout(() => { if (!EVO_BUSY) playEvolution(+m[1], +m[2]); }, 700); })();
